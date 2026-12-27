@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
 """Run production EngineLifecycle against a synthetic loopback HTTP peer on macOS.
 
-Exercises actual host messages/acknowledgements, not a second boolean model.
+Pass --simulator <booted UDID> to exercise iOS Foundation instead of macOS.
 Does not start PiP, a phone task, or a real user engine.
 """
+import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import platform
+import select
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if sys.platform != 'darwin':
     raise SystemExit('Requires the macOS Foundation/Swift toolchain')
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--simulator', metavar='UDID', help='booted iOS Simulator')
+args = parser.parse_args()
 root = Path(__file__).resolve().parents[3]
 source = (root / 'app/ios/Runner/EngineChannel.swift').read_text()
 production = source[source.index('private final class EngineLifecycle:'):source.index('/// dsh/runtime:')]
@@ -25,15 +33,32 @@ class Peer(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path.startswith('/slow-auth/') and self.disconnected(10):
+            return
+        if self.path.startswith('/offline/'):
+            self.disconnected(30)
+            return
         self.send_response(303)
         self.send_header('Set-Cookie', 'dsh-auth-test=synthetic')
         self.end_headers()
 
+    def disconnected(self, seconds):
+        # No further input is expected on this HTTP/1.0 connection. Return on
+        # cancellation instead of writing a late reply to a closed socket.
+        return bool(select.select([self.connection], [], [], seconds)[0])
+
     def do_POST(self):
         value = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert self.headers['Cookie'] == 'dsh-auth-test=synthetic'
-        assert self.path == '/dsh-go/v1/lifecycle'
-        posts[value['revision']] = value
+        endpoint = '/dsh-go/v1/lifecycle'
+        assert self.path.endswith(endpoint)
+        prefix = self.path[:-len(endpoint)]
+        # The same delay after a background ACK must still trigger recovery.
+        slow = prefix == '/slow-post' or (prefix == '/warm' and value['foreground'])
+        if slow and self.disconnected(10):
+            return
+        if not prefix:
+            posts[value['revision']] = value
         # The bridge normalizes foreground observations to no background grant.
         host = {**value, 'computePermission': (
             'granted' if not value['foreground'] and value['computePermission'] == 'granted' else 'denied')}
@@ -50,7 +75,39 @@ class Peer(BaseHTTPRequestHandler):
 
 fixture = r'''
 @main struct BackgroundFixture {
+  static func startup(_ origin: String, _ scenario: String) -> String {
+    let queue = DispatchQueue(label: "engine-startup-fixture")
+    var lost = false
+    let lifecycle = EngineLifecycle(queue: queue, updateNative: { _, _ in }, changed: {}, lostServer: { lost = true })
+    queue.sync {
+      lifecycle.observe(foreground: scenario != "warm")
+      lifecycle.runtime(baseUrl: origin + "/" + scenario, token: "synthetic")
+    }
+    defer { queue.sync { lifecycle.runtime(baseUrl: nil, token: nil) } }
+    let deadline = DispatchTime.now() + 25
+    while DispatchTime.now() < deadline {
+      let outcome: String? = queue.sync {
+        if lost { return "lost" }
+        let state = lifecycle.status()
+        guard let revision = state["revision"] as? Int,
+              state["acknowledgedRevision"] as? Int == revision else { return nil }
+        if !lifecycle.foreground {
+          lifecycle.observe(foreground: true)
+          return nil
+        }
+        return "ack"
+      }
+      if let outcome { return outcome }
+      Thread.sleep(forTimeInterval: 0.01)
+    }
+    return "deadline"
+  }
+
   static func main() throws {
+    if CommandLine.arguments.count == 3 {
+      print(startup(CommandLine.arguments[1], CommandLine.arguments[2]))
+      return
+    }
     let queue = DispatchQueue(label: "engine-background-fixture")
     let lifecycle = EngineLifecycle(queue: queue, updateNative: { _, _ in }, changed: {}, lostServer: {})
     func phase(_ name: String, _ change: () -> Void) throws {
@@ -111,8 +168,30 @@ try:
         swift = temporary / 'check.swift'
         executable = temporary / 'check'
         swift.write_text('import Foundation\n' + production + fixture)
-        subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', str(swift), '-o', str(executable)], check=True)
-        run = subprocess.run([str(executable), f'http://127.0.0.1:{server.server_port}'], check=True, text=True, capture_output=True, timeout=60)
+        compiler = ['xcrun', 'swiftc']
+        runner = []
+        if args.simulator:
+            compiler = ['xcrun', '--sdk', 'iphonesimulator', 'swiftc',
+                        '-target', f'{platform.machine()}-apple-ios15.0-simulator']
+            runner = ['xcrun', 'simctl', 'spawn', args.simulator]
+        subprocess.run([*compiler, '-swift-version', '5', '-parse-as-library', str(swift), '-o', str(executable)], check=True)
+        command = [*runner, str(executable), f'http://127.0.0.1:{server.server_port}']
+        run = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
+
+        # #4445: two 4 s timeouts plus the 1 s retry can restart a slow but
+        # healthy engine. Both legs of the initial handshake can stall.
+        expected = {'slow-auth': 'ack', 'slow-post': 'ack', 'warm': 'lost', 'offline': 'lost'}
+
+        def check_startup(scenario):
+            start = time.monotonic()
+            outcome = subprocess.check_output([*command, scenario], text=True, timeout=30).strip()
+            print(f'{scenario}: {outcome} after {time.monotonic() - start:.1f}s')
+            return outcome
+
+        with ThreadPoolExecutor(max_workers=len(expected)) as pool:
+            outcomes = dict(zip(expected, pool.map(check_startup, expected)))
+        assert outcomes == expected, (outcomes, expected)
+        print('PASS: lifecycle startup and recovery', outcomes)
     seen = [json.loads(line) for line in run.stdout.splitlines()]
     assert len(seen) == 26, 'all source transitions must be acknowledged'
     granted = {
