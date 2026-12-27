@@ -291,6 +291,8 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
   private var cookie: String?
   private var requested = -1
   private var acknowledged = -1
+  private var startupDeadline: TimeInterval = 0
+  var awaitingFirstAck: Bool { acknowledged < 0 }
   private(set) var failure: String?
   private var continuedProcessing = false
   private var pictureInPicture = false
@@ -312,7 +314,6 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     configuration.httpCookieStorage = nil
     configuration.httpShouldSetCookies = false
     configuration.connectionProxyDictionary = [:]
-    configuration.timeoutIntervalForRequest = 4
     let delegateQueue = OperationQueue()
     delegateQueue.underlyingQueue = queue
     return URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
@@ -382,6 +383,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     cookie = nil
     requested = -1
     acknowledged = -1
+    startupDeadline = ProcessInfo.processInfo.systemUptime + 12
     failure = nil
     failures = 0
     push()
@@ -445,13 +447,20 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     }
   }
 
+  private func lifecycleRequest(_ url: URL) -> URLRequest {
+    // The listener can be ready while Node is still loading. Share one startup
+    // window across authentication, the first POST and any superseding revisions.
+    let remaining = foreground && awaitingFirstAck ? startupDeadline - ProcessInfo.processInfo.systemUptime : 0
+    return URLRequest(url: url, timeoutInterval: max(4, remaining))
+  }
+
   private func authenticate(origin: String, token: String, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
     var allowed = CharacterSet.alphanumerics
     allowed.insert(charactersIn: "-_")
     guard let encoded = token.addingPercentEncoding(withAllowedCharacters: allowed),
       let url = URL(string: origin + "/?token=" + encoded)
     else { return done("ios_lifecycle_endpoint") }
-    let request = URLRequest(url: url)
+    let request = lifecycleRequest(url)
     task = session.dataTask(with: request) { [weak self] _, response, error in
       guard let self, current() else { return }
       guard error == nil, let http = response as? HTTPURLResponse else { return done("ios_lifecycle_unavailable") }
@@ -466,7 +475,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
 
   private func send(origin: String, revision: Int, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
     guard let url = URL(string: origin + "/dsh-go/v1/lifecycle"), let cookie else { return done("ios_lifecycle_endpoint") }
-    var request = URLRequest(url: url)
+    var request = lifecycleRequest(url)
     request.httpMethod = "POST"
     request.setValue(cookie, forHTTPHeaderField: "Cookie")
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1272,7 +1281,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     guard let lastStart, !requestedStop, pending == nil,
       native?.currentState()["phase"] as? String == "running"
     else { return }
-    appendLog("本机引擎的本地服务在后台被系统回收，正在重新启动。", stream: "system")
+    let message = lifecycle.awaitingFirstAck
+      ? "本机引擎首次同步未收到响应，正在重新启动。"
+      : "本机引擎的本地服务未响应，正在重新启动。"
+    appendLog(message, stream: "system")
     retirePhone()
     lifecycle.runtime(baseUrl: nil, token: nil)
     skills.stop(runtimeGeneration: runtimeGeneration)
